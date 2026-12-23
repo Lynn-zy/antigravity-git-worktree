@@ -210,9 +210,20 @@ read_sidecar_pid() {
   fi
 }
 
+read_sidecar_exec_path() {
+  local plugin_dir="$1"
+  local pid_file="${plugin_dir}/.sidecar.pid"
+  if [ ! -f "$pid_file" ]; then
+    return 0
+  fi
+
+  sed -n 's/.*"execPath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$pid_file" 2>/dev/null | head -n 1 || true
+}
+
 stop_sidecar_pid() {
   local sidecar_pid="${1:-}"
   local pid_file="${2:-}"
+  local recorded_exec="${3:-}"
 
   if [ -z "$sidecar_pid" ] || ! [[ "$sidecar_pid" =~ ^[0-9]+$ ]] || [ "$sidecar_pid" -le 1 ] || [ "$sidecar_pid" -eq "$$" ]; then
     return 0
@@ -223,10 +234,38 @@ stop_sidecar_pid() {
     return 0
   fi
 
-  local comm=""
+  local comm="" cmd_args=""
   comm="$(ps -p "$sidecar_pid" -o comm= 2>/dev/null | awk '{print $1}' || true)"
+  cmd_args="$(ps -p "$sidecar_pid" -o args= 2>/dev/null || true)"
   local base_comm="${comm##*/}"
-  if [ "$base_comm" != "node" ] && [ "$base_comm" != "nodejs" ]; then
+  local lower_comm
+  lower_comm="$(printf '%s' "$base_comm" | tr '[:upper:]' '[:lower:]')"
+
+  local is_node_proc=0
+  local is_matching_proc=0
+  if [ "$lower_comm" = "node" ] || [ "$lower_comm" = "nodejs" ]; then
+    is_node_proc=1
+  fi
+
+  if [ -n "$recorded_exec" ]; then
+    local expected_base="${recorded_exec##*/}"
+    local lower_expected
+    lower_expected="$(printf '%s' "$expected_base" | tr '[:upper:]' '[:lower:]')"
+    if [ "$lower_comm" = "$lower_expected" ] || printf '%s' "$cmd_args" | grep -F -q "$recorded_exec"; then
+      is_matching_proc=1
+    fi
+  elif [ "$is_node_proc" -eq 1 ] || printf '%s' "$lower_comm" | grep -q 'antigravity'; then
+    is_matching_proc=1
+  fi
+
+  # Antigravity 桌面端会以宿主可执行文件运行 Sidecar，非 node 进程必须确认命令行含 main.mjs 或 sidecar_sdk，防止误杀主窗口
+  if [ "$is_matching_proc" -eq 1 ] && [ "$is_node_proc" -eq 0 ]; then
+    if ! printf '%s' "$cmd_args" | grep -E -q '(^|[[:space:]/\\])main\.mjs([[:space:]]|$)|sidecar_sdk'; then
+      is_matching_proc=0
+    fi
+  fi
+
+  if [ "$is_matching_proc" -eq 0 ]; then
     [ -n "$pid_file" ] && rm -f "$pid_file" 2>/dev/null || true
     return 0
   fi
@@ -263,7 +302,8 @@ assert_safe_target "$NORMALIZED_TARGET"
 if [ "$MODE" = "uninstall" ]; then
   if [ -L "$NORMALIZED_TARGET" ] || [ -e "$NORMALIZED_TARGET" ]; then
     RUNNING_PID="$(read_sidecar_pid "$NORMALIZED_TARGET")"
-    STOPPED_PID="$(stop_sidecar_pid "$RUNNING_PID" "${NORMALIZED_TARGET}/.sidecar.pid")"
+    RUNNING_EXEC="$(read_sidecar_exec_path "$NORMALIZED_TARGET")"
+    STOPPED_PID="$(stop_sidecar_pid "$RUNNING_PID" "${NORMALIZED_TARGET}/.sidecar.pid" "$RUNNING_EXEC")"
     remove_target_safely "$NORMALIZED_TARGET"
     if [ -n "$STOPPED_PID" ]; then
       printf '%s\n%s\n\n%s\n%s\n' \
@@ -288,11 +328,13 @@ assert_source_runtime_files
 
 WAS_ALREADY_INSTALLED=0
 RUNNING_PID=""
+RUNNING_EXEC=""
 if [ -f "${NORMALIZED_TARGET}/plugin.json" ]; then
   WAS_ALREADY_INSTALLED=1
 fi
 if [ -d "$NORMALIZED_TARGET" ]; then
   RUNNING_PID="$(read_sidecar_pid "$NORMALIZED_TARGET")"
+  RUNNING_EXEC="$(read_sidecar_exec_path "$NORMALIZED_TARGET")"
 fi
 
 mkdir -p "$(dirname "$NORMALIZED_TARGET")"
@@ -300,7 +342,7 @@ remove_target_safely "$NORMALIZED_TARGET"
 
 if [ "$MODE" = "link" ]; then
   ln -s "$REPO_ROOT" "$NORMALIZED_TARGET"
-  RESTARTED_PID="$(stop_sidecar_pid "$RUNNING_PID" "${NORMALIZED_TARGET}/.sidecar.pid")"
+  RESTARTED_PID="$(stop_sidecar_pid "$RUNNING_PID" "${NORMALIZED_TARGET}/.sidecar.pid" "$RUNNING_EXEC")"
   print_install_summary \
     "已创建 \"Git Graph\" (antigravity-git-worktree) 符号链接：${NORMALIZED_TARGET} -> ${REPO_ROOT}" \
     "Linked 'Git Graph' (antigravity-git-worktree) symlink: ${NORMALIZED_TARGET} -> ${REPO_ROOT}" \
@@ -314,7 +356,7 @@ cp -p "${REPO_ROOT}/plugin.json" "${NORMALIZED_TARGET}/plugin.json"
 copy_filtered_dir "${REPO_ROOT}/assets" "${NORMALIZED_TARGET}/assets"
 copy_filtered_dir "${REPO_ROOT}/sidecars/panel" "${NORMALIZED_TARGET}/sidecars/panel"
 
-RESTARTED_PID="$(stop_sidecar_pid "$RUNNING_PID" "${NORMALIZED_TARGET}/.sidecar.pid")"
+RESTARTED_PID="$(stop_sidecar_pid "$RUNNING_PID" "${NORMALIZED_TARGET}/.sidecar.pid" "$RUNNING_EXEC")"
 if [ "$WAS_ALREADY_INSTALLED" -eq 1 ]; then
   print_install_summary \
     "已更新 \"Git Graph\" (antigravity-git-worktree)：${NORMALIZED_TARGET}" \

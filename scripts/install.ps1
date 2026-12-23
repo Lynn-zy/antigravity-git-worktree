@@ -408,11 +408,15 @@ function Read-SidecarPidRecord {
         $parsed = $raw | ConvertFrom-Json
         $sidecarPid = 0
         $startedAtMs = $null
+        $execPath = $null
         if ($parsed -and $parsed.PSObject.Properties['pid']) {
             $sidecarPid = [int]$parsed.pid
         }
         if ($parsed -and $parsed.PSObject.Properties['startedAt']) {
             $startedAtMs = [int64]$parsed.startedAt
+        }
+        if ($parsed -and $parsed.PSObject.Properties['execPath'] -and (-not [string]::IsNullOrWhiteSpace([string]$parsed.execPath))) {
+            $execPath = ([string]$parsed.execPath).Trim()
         }
         if ($sidecarPid -le 0 -or $sidecarPid -eq $PID) {
             return $null
@@ -420,12 +424,31 @@ function Read-SidecarPidRecord {
         return @{
             Pid         = $sidecarPid
             StartedAtMs = $startedAtMs
+            ExecPath    = $execPath
             PidFile     = $pidFile
         }
     }
     catch {
         return $null
     }
+}
+
+function Get-ProcessCommandLine {
+    param(
+        [Parameter(Mandatory = $true)]
+        [int]$ProcessId
+    )
+
+    try {
+        $cimProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
+        if ($cimProc -and $cimProc.CommandLine) {
+            return [string]$cimProc.CommandLine
+        }
+    }
+    catch {
+        # 忽略受限环境下的 CIM 查询失败
+    }
+    return ''
 }
 
 function Stop-SidecarFromRecord {
@@ -440,6 +463,7 @@ function Stop-SidecarFromRecord {
 
     $sidecarPid = [int]$Record.Pid
     $startedAtMs = $Record.StartedAtMs
+    $execPath = $Record.ExecPath
     $pidFile = [string]$Record.PidFile
 
     $proc = Get-Process -Id $sidecarPid -ErrorAction SilentlyContinue
@@ -450,21 +474,49 @@ function Stop-SidecarFromRecord {
         return 0
     }
 
-    # 校验进程名与启动时间，避免系统 PID 复用导致误杀无关进程
-    $isMatchingNode = $proc.ProcessName -ieq 'node'
-    if ($isMatchingNode -and ($null -ne $startedAtMs)) {
+    # Antigravity 2.0 通过自带 Electron（Antigravity.exe）而非独立 node.exe 拉起 Sidecar，需同时校验可执行身份与命令行
+    $isMatchingProcess = $false
+    if ($execPath) {
+        $expectedName = [System.IO.Path]::GetFileNameWithoutExtension($execPath)
+        $actualPath = $null
         try {
-            $recordedUtc = [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$startedAtMs).UtcDateTime
-            if ($proc.StartTime.ToUniversalTime() -gt $recordedUtc.AddSeconds(60)) {
-                $isMatchingNode = $false
-            }
+            $actualPath = $proc.Path
         }
         catch {
-            # 无法读取进程启动时间时保留进程名校验结果
+            $actualPath = $null
+        }
+        if ($actualPath -and $actualPath.Equals($execPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $isMatchingProcess = $true
+        }
+        elseif ($expectedName -and ($proc.ProcessName -ieq $expectedName)) {
+            $isMatchingProcess = $true
+        }
+    }
+    elseif (($proc.ProcessName -ieq 'node') -or ($proc.ProcessName -ieq 'Antigravity')) {
+        $isMatchingProcess = $true
+    }
+
+    # 非 node 可执行文件（如 Antigravity.exe）同时承载桌面端主窗口与渲染进程，必须确认命令行属于 Sidecar
+    if ($isMatchingProcess -and ($proc.ProcessName -ine 'node')) {
+        $cmdLine = Get-ProcessCommandLine -ProcessId $sidecarPid
+        if ($cmdLine -notmatch '(?:\bmain\.mjs\b|sidecar_sdk)') {
+            $isMatchingProcess = $false
         }
     }
 
-    if (-not $isMatchingNode) {
+    if ($isMatchingProcess -and ($null -ne $startedAtMs)) {
+        try {
+            $recordedUtc = [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$startedAtMs).UtcDateTime
+            if ($proc.StartTime.ToUniversalTime() -gt $recordedUtc.AddSeconds(60)) {
+                $isMatchingProcess = $false
+            }
+        }
+        catch {
+            # 无法读取进程启动时间时保留可执行与命令行校验结果
+        }
+    }
+
+    if (-not $isMatchingProcess) {
         if (Test-EntryExists -Path $pidFile) {
             Remove-Item -Path $pidFile -Force -ErrorAction SilentlyContinue
         }

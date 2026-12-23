@@ -1090,6 +1090,22 @@ test("writeSidecarPidFile and removeSidecarPidFile write JSON and guard against 
     assert.deepEqual(JSON.parse(fs.readFileSync(pidPath, "utf8")), {
       pid: 24680,
       startedAt: 1700000000000,
+      execPath: process.execPath,
+    });
+
+    assert.equal(
+      writeSidecarPidFile({
+        pidPath,
+        pid: 24680,
+        startedAt: 1700000000000,
+        execPath: "C:\\Program Files\\Antigravity\\Antigravity.exe",
+      }),
+      true,
+    );
+    assert.deepEqual(JSON.parse(fs.readFileSync(pidPath, "utf8")), {
+      pid: 24680,
+      startedAt: 1700000000000,
+      execPath: "C:\\Program Files\\Antigravity\\Antigravity.exe",
     });
 
     assert.equal(removeSidecarPidFile({ pidPath, pid: 11111 }), false);
@@ -1204,6 +1220,84 @@ test(
         [/Updated 'Git Graph'/, /toggle "Git Graph" off and back on/],
       );
       proc2.kill();
+
+      // 2.5 模拟 Antigravity Electron 宿主（非 node 可执行文件）运行 Sidecar：
+      //     命令行含 main.mjs 时应精准重启；不含 main.mjs/sidecar_sdk 的普通宿主进程绝不可误杀
+      const pwshExe = path.join(
+        process.env.SystemRoot || "C:\\Windows",
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+      );
+      const hostSidecarProc = spawn(
+        pwshExe,
+        ["-NoProfile", "-Command", "Start-Sleep -Seconds 30; # main.mjs"],
+        { stdio: "ignore" },
+      );
+      children.push(hostSidecarProc);
+      writeSidecarPidFile({
+        pidPath: path.join(targetDir, ".sidecar.pid"),
+        pid: hostSidecarProc.pid,
+        startedAt: Date.now(),
+        execPath: pwshExe,
+      });
+
+      const hostUpdateRes = runPowershellInstaller("powershell.exe", fixturePs1, [
+        "-TargetDir",
+        targetDir,
+      ]);
+      assert.equal(hostUpdateRes.status, 0, hostUpdateRes.stderr);
+      assert.equal(
+        await waitExit(hostSidecarProc),
+        true,
+        "non-node host binary running main.mjs must be restarted",
+      );
+      assertBilingualBlocks(
+        hostUpdateRes.stdout,
+        [
+          /已更新 "Git Graph"/,
+          new RegExp(
+            `已自动重启运行中的 "Git Graph" Sidecar（PID ${hostSidecarProc.pid}）`,
+          ),
+        ],
+        [
+          /Updated 'Git Graph'/,
+          new RegExp(
+            `Automatically restarted the running "Git Graph" sidecar \\(PID ${hostSidecarProc.pid}\\)`,
+          ),
+        ],
+      );
+
+      const unrelatedHostProc = spawn(
+        pwshExe,
+        ["-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
+        { stdio: "ignore" },
+      );
+      children.push(unrelatedHostProc);
+      writeSidecarPidFile({
+        pidPath: path.join(targetDir, ".sidecar.pid"),
+        pid: unrelatedHostProc.pid,
+        startedAt: Date.now(),
+        execPath: pwshExe,
+      });
+
+      const unrelatedRes = runPowershellInstaller("powershell.exe", fixturePs1, [
+        "-TargetDir",
+        targetDir,
+      ]);
+      assert.equal(unrelatedRes.status, 0, unrelatedRes.stderr);
+      assert.equal(
+        unrelatedHostProc.exitCode,
+        null,
+        "non-node host binary without main.mjs/sidecar_sdk in command line must never be killed",
+      );
+      assertBilingualBlocks(
+        unrelatedRes.stdout,
+        [/已更新 "Git Graph"/, /先关闭再重新开启 "Git Graph"/],
+        [/Updated 'Git Graph'/, /toggle "Git Graph" off and back on/],
+      );
+      unrelatedHostProc.kill();
 
       // 3. 卸载时应先停止运行中的 Sidecar，再安全删除目标目录
       const proc3 = spawnDummyNode();
