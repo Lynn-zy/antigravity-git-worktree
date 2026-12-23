@@ -147,6 +147,11 @@ export const MESSAGES = Object.freeze({
     'popover.copySha': '复制完整 SHA',
     'popover.copiedSha': '已复制完整 SHA：{sha}',
 
+    // 轻提示操作
+    'toast.copy': '复制提示内容',
+    'toast.copied': '已复制',
+    'toast.close': '关闭提示',
+
     // 后端标准错误码映射（docs/spec.md 5.1）
     'error.INVALID_REQUEST': '请求参数无效或包含非法字符，请刷新后重试。',
     'error.OUT_OF_WORKTREE': '文件路径试图越出当前工作树目录范围，操作已被安全拦截。',
@@ -299,6 +304,11 @@ export const MESSAGES = Object.freeze({
     'popover.deletions': '{count} deletions(-)',
     'popover.copySha': 'Copy Full SHA',
     'popover.copiedSha': 'Copied SHA: {sha}',
+
+    // Toast actions
+    'toast.copy': 'Copy Message',
+    'toast.copied': 'Copied',
+    'toast.close': 'Close Notification',
 
     // Backend canonical error code messages (docs/spec.md 5.1)
     'error.INVALID_REQUEST': 'Invalid request parameters or disallowed characters. Please refresh and try again.',

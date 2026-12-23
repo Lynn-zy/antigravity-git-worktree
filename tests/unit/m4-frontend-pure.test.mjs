@@ -67,7 +67,7 @@ import {
   FOLDER_ICON_NAMES,
   FOLDER_ICON_LIGHT_VARIANTS,
 } from '../../sidecars/panel/public/modules/file-icon-map.js';
-import { computeToastPlacement } from '../../sidecars/panel/public/modules/toast.js';
+import { computeToastPlacement, formatToastCopyText } from '../../sidecars/panel/public/modules/toast.js';
 import { parseCommitMarkdown, parseInlineMarkdown } from '../../sidecars/panel/public/modules/markdown.js';
 import { CODICON_PATHS } from '../../sidecars/panel/public/modules/codicons.js';
 import {
@@ -1200,6 +1200,16 @@ test('toast: 锚点下方放得下时贴在下方，放不下时改到上方，�
     { edge: 'top', offset: 80 },
     '部分可见的锚点贴在可见部分下方',
   );
+});
+
+test('toast: formatToastCopyText 合并主文案与详情并规整首尾空白', () => {
+  assert.equal(
+    formatToastCopyText('远程分支已分叉', 'hint: diverging\nfatal: aborting.'),
+    '远程分支已分叉\nhint: diverging\nfatal: aborting.',
+  );
+  assert.equal(formatToastCopyText('  仅主文案  ', ''), '仅主文案');
+  assert.equal(formatToastCopyText('', '  fatal: detail only  '), 'fatal: detail only');
+  assert.equal(formatToastCopyText('主文案', '   \n  '), '主文案');
 });
 
 test('app: normalizeWorkspaceUriKey 与 areWorkspaceUriListsEqual 消除 Windows 盘符编码、大小写与末尾斜杠差异且保留顺序', () => {

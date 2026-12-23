@@ -12,6 +12,7 @@ import vm from 'node:vm';
 export const PANEL_APP_MODULES = Object.freeze([
   'modules/theme.js',
   'modules/i18n.js',
+  'modules/clipboard.js',
   'modules/graph-layout.js',
   'modules/popover.js',
   'modules/markdown.js',

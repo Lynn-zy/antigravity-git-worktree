@@ -1705,15 +1705,30 @@ body.is-resizing-panes {
   line-height: 18px;
 }
 
-/* 提示贴在操作控件旁、常压在列表行上，除关闭按钮外点击穿透，不挡住正在操作的行 */
-.gw-toast > .gw-icon-btn {
+/* 普通瞬时提示常压在列表行上，除操作按钮外保持点击穿透；错误/警告等可复制提示放开指针以支持划选与悬停暂停 */
+.gw-toast.is-copyable {
   pointer-events: auto;
+  user-select: text;
+}
+
+.gw-toast-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  pointer-events: auto;
+  user-select: none;
+}
+
+.gw-toast-copy-btn.is-copied {
+  color: var(--gw-status-success);
 }
 
 .gw-toast-icon {
   flex: none;
   padding-top: 1px;
   color: var(--gw-primary);
+  user-select: none;
 }
 
 .gw-toast.is-error .gw-toast-icon {

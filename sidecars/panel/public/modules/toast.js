@@ -3,10 +3,14 @@
  * 没有锚点或锚点不可见时停靠在面板底部。同一锚点的提示条叠成一栈。
  */
 
+import { copyTextWithFallback } from './clipboard.js';
+
 const TOAST_GAP = 4;
 const TOAST_EDGE_MARGIN = 8;
 const MIN_SPACE_BELOW = 96;
 const MAX_TOASTS_PER_STACK = 3;
+const RESUME_MIN_DURATION_MS = 1500;
+const COPY_FEEDBACK_DURATION_MS = 1600;
 
 /**
  * 计算提示栈的固定定位。
@@ -40,17 +44,48 @@ export const computeToastPlacement = (anchorRect, viewportHeight, clipRects = []
 };
 
 /**
+ * 拼接轻提示的完整复制文本：存在详情时以换行连接摘要与详情。
+ *
+ * @param {string} message 提示主文案
+ * @param {string} [detail=''] 附加详情文本（如 Git 原始错误输出）
+ * @returns {string} 可直接复制到剪贴板的完整文本（无副作用）
+ */
+export const formatToastCopyText = (message, detail = '') => {
+  const normalizedMessage = typeof message === 'string' ? message.trim() : '';
+  const normalizedDetail = typeof detail === 'string' ? detail.trim() : '';
+  if (!normalizedDetail) return normalizedMessage;
+  if (!normalizedMessage) return normalizedDetail;
+  return `${normalizedMessage}\n${normalizedDetail}`;
+};
+
+/**
  * 创建就近提示控制器。
  *
- * @param {{ layerEl: HTMLElement, createIcon: (name: string, className?: string) => SVGElement }} options 提示栈挂载层与图标工厂
+ * @param {{
+ *   layerEl: HTMLElement,
+ *   createIcon: (name: string, className?: string) => SVGElement,
+ *   getT?: () => (key: string) => string,
+ *   copyText?: (text: string, doc: Document) => Promise<boolean> | boolean,
+ * }} options 提示栈挂载层、图标工厂与可选的本地化/剪贴板依赖
  * @returns {{
  *   show: (message: string, variant?: 'info' | 'success' | 'warning' | 'error', options?: { detail?: string, anchor?: Element | null }) => void
  * }} 提示控制接口（有 DOM 写入、定时器与 resize 监听副作用）
  */
-export const createToastController = ({ layerEl, createIcon }) => {
+export const createToastController = ({
+  layerEl,
+  createIcon,
+  getT = null,
+  copyText = copyTextWithFallback,
+}) => {
   const doc = layerEl.ownerDocument;
   const win = doc.defaultView;
   const stacks = new Map();
+
+  const labelOf = (key, fallback) => {
+    if (typeof getT !== 'function') return fallback;
+    const translated = getT()(key);
+    return translated && translated !== key ? translated : fallback;
+  };
 
   // 祖先滚动容器会裁掉锚点，例如更改区滚动后提交按钮已滚出该区可视范围、但仍在视口内
   const collectClipRects = (anchor) => {
@@ -110,15 +145,24 @@ export const createToastController = ({ layerEl, createIcon }) => {
       contentWrap.append(detailDiv);
     }
 
-    const closeBtn = doc.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'gw-icon-btn';
-    closeBtn.setAttribute('aria-label', 'Close');
-    closeBtn.append(createIcon('close'));
+    const actionsWrap = doc.createElement('div');
+    actionsWrap.className = 'gw-toast-actions';
 
+    let remainingMs = variant === 'error' || variant === 'warning' ? 5500 : 3400;
+    let timerStartedAt = 0;
     let timerId = null;
+    let copyFeedbackTimerId = null;
+    let isHovered = false;
+    let isFocused = false;
+    let dismissed = false;
+
     const dismiss = () => {
+      if (dismissed) return;
+      dismissed = true;
       win.clearTimeout(timerId);
+      win.clearTimeout(copyFeedbackTimerId);
+      timerId = null;
+      copyFeedbackTimerId = null;
       toastEl.remove();
       // 被挤出栈的旧提示到期时，同一锚点可能已建了新栈，只清理自己所在的栈
       if (stackEl.childElementCount === 0 && stacks.get(anchor) === stackEl) {
@@ -127,10 +171,88 @@ export const createToastController = ({ layerEl, createIcon }) => {
       }
     };
 
+    const startTimer = () => {
+      if (dismissed || timerId !== null || isHovered || isFocused) return;
+      timerStartedAt = Date.now();
+      timerId = win.setTimeout(dismiss, remainingMs);
+    };
+
+    const pauseTimer = () => {
+      if (timerId === null) return;
+      win.clearTimeout(timerId);
+      timerId = null;
+      remainingMs = Math.max(RESUME_MIN_DURATION_MS, remainingMs - (Date.now() - timerStartedAt));
+    };
+
+    const copyable = variant === 'error' || variant === 'warning' || Boolean(typeof detail === 'string' && detail.trim());
+    if (copyable) {
+      toastEl.classList.add('is-copyable');
+      const copyLabel = labelOf('toast.copy', 'Copy Message');
+      const copyBtn = doc.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'gw-icon-btn gw-toast-copy-btn';
+      copyBtn.dataset.testid = 'toast-copy-btn';
+      copyBtn.title = copyLabel;
+      copyBtn.setAttribute('aria-label', copyLabel);
+      copyBtn.append(createIcon('copy'));
+
+      copyBtn.addEventListener('click', () => {
+        const textToCopy = formatToastCopyText(message, detail);
+        void Promise.resolve(copyText(textToCopy, doc)).then((copied) => {
+          if (!copied || dismissed || !toastEl.isConnected) return;
+          const copiedLabel = labelOf('toast.copied', 'Copied');
+          copyBtn.classList.add('is-copied');
+          copyBtn.title = copiedLabel;
+          copyBtn.setAttribute('aria-label', copiedLabel);
+          copyBtn.replaceChildren(createIcon('check'));
+          // 复制成功后留出足够时间让用户确认勾号反馈
+          remainingMs = Math.max(remainingMs, COPY_FEEDBACK_DURATION_MS + 200);
+          win.clearTimeout(copyFeedbackTimerId);
+          copyFeedbackTimerId = win.setTimeout(() => {
+            if (dismissed || !copyBtn.isConnected) return;
+            const latestCopyLabel = labelOf('toast.copy', 'Copy Message');
+            copyBtn.classList.remove('is-copied');
+            copyBtn.title = latestCopyLabel;
+            copyBtn.setAttribute('aria-label', latestCopyLabel);
+            copyBtn.replaceChildren(createIcon('copy'));
+          }, COPY_FEEDBACK_DURATION_MS);
+        });
+      });
+
+      actionsWrap.append(copyBtn);
+    }
+
+    const closeLabel = labelOf('toast.close', 'Close');
+    const closeBtn = doc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'gw-icon-btn';
+    closeBtn.dataset.testid = 'toast-close-btn';
+    closeBtn.title = closeLabel;
+    closeBtn.setAttribute('aria-label', closeLabel);
+    closeBtn.append(createIcon('close'));
     closeBtn.addEventListener('click', dismiss);
-    toastEl.append(iconWrap, contentWrap, closeBtn);
+    actionsWrap.append(closeBtn);
+
+    toastEl.addEventListener('mouseenter', () => {
+      isHovered = true;
+      pauseTimer();
+    });
+    toastEl.addEventListener('mouseleave', () => {
+      isHovered = false;
+      startTimer();
+    });
+    toastEl.addEventListener('focusin', () => {
+      isFocused = true;
+      pauseTimer();
+    });
+    toastEl.addEventListener('focusout', (event) => {
+      isFocused = Boolean(event.relatedTarget && toastEl.contains(event.relatedTarget));
+      if (!isFocused) startTimer();
+    });
+
+    toastEl.append(iconWrap, contentWrap, actionsWrap);
     stackEl.append(toastEl);
-    timerId = win.setTimeout(dismiss, variant === 'error' || variant === 'warning' ? 5500 : 3400);
+    startTimer();
   };
 
   win.addEventListener('resize', () => {

@@ -993,7 +993,14 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
         && JSON.parse(init.body).selectedRepoId === repoBId;
       if (!isSwitchToRepoB) return originalFetch.call(window, input, init);
       window.fetch = originalFetch;
-      const body = JSON.stringify({ ok: false, error: { code: 'GIT_ERROR', message: 'snapshot failed' } });
+      const body = JSON.stringify({
+        ok: false,
+        error: {
+          code: 'GIT_ERROR',
+          message: 'snapshot failed',
+          detail: 'fatal: mock detail line 1\\nfatal: mock detail line 2',
+        },
+      });
       return Promise.resolve(new Response(body, { status: 500, headers: { 'Content-Type': 'application/json' } }));
     };
   })()`);
@@ -1001,7 +1008,42 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   await page.waitFor('Boolean(document.querySelector("[data-testid=toast-error]"))', { description: 'repo switch failure toast' });
   assert.deepEqual((await repoRowsState()).map((row) => row.selected), [true, false], '切换失败后高亮回到 repoA');
   assert.equal(await page.evaluate(showsRepoB), false, '切换失败后仍显示 repoA');
-  await page.clickSelector('[data-testid="toast-error"] .gw-icon-btn');
+  // 验证错误提示可划选并支持一键复制带原始换行的完整文案
+  const toastCopyCheck = await page.evaluate(`(() => {
+    const toast = document.querySelector('[data-testid="toast-error"]');
+    const toastStyle = getComputedStyle(toast);
+    window.__gwCopiedToastText = null;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          window.__gwCopiedToastText = text;
+        },
+      },
+    });
+    return {
+      pointerEvents: toastStyle.pointerEvents,
+      userSelect: toastStyle.userSelect,
+      hasCopyBtn: Boolean(toast.querySelector('[data-testid="toast-copy-btn"]')),
+    };
+  })()`);
+  assert.deepEqual(toastCopyCheck, {
+    pointerEvents: 'auto',
+    userSelect: 'text',
+    hasCopyBtn: true,
+  });
+  await page.clickSelector('[data-testid="toast-error"] [data-testid="toast-copy-btn"]');
+  await page.waitFor(
+    'Boolean(document.querySelector(\'[data-testid="toast-error"] [data-testid="toast-copy-btn"].is-copied\'))',
+    { description: 'toast copy button feedback state' },
+  );
+  const copiedToastText = await page.evaluate('window.__gwCopiedToastText');
+  assert.equal(
+    copiedToastText,
+    'Git 命令执行失败，请检查详细信息或在终端重试。\nfatal: mock detail line 1\nfatal: mock detail line 2',
+  );
+  await page.clickSelector('[data-testid="toast-error"] [data-testid="toast-close-btn"]');
+  await page.waitFor('!document.querySelector("[data-testid=toast-error]")', { description: 'error toast dismissed' });
 
   // 验证 auto 范围引用徽标：当前分支带名称，上游只显示云图标，标签等无关引用不显示
   const autoBadges = await page.evaluate(`(() => {

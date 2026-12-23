@@ -16,6 +16,7 @@ import {
 import { computeMinOcclusionPopoverStyle } from './popover.js';
 import { renderCommitMarkdown } from './markdown.js';
 import { formatRelativeTime, formatAbsoluteTime } from './i18n.js';
+import { copyTextWithFallback } from './clipboard.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const GRAPH_HARD_SOFT_LIMIT = 2000;
@@ -69,32 +70,6 @@ const matchesSearchQuery = (commit, normalizedQuery) => {
     ...(commit.refs ?? []).flatMap((ref) => [ref.name, ref.fullRef]),
   ];
   return haystacks.some((field) => typeof field === 'string' && field.toLowerCase().includes(normalizedQuery));
-};
-
-const copyTextWithFallback = async (text) => {
-  try {
-    if (navigator?.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // sandbox iframe 下 Clipboard API 可能受限，回退到临时 textarea 复制
-  }
-  try {
-    const helper = document.createElement('textarea');
-    helper.value = text;
-    helper.setAttribute('readonly', 'true');
-    helper.style.position = 'fixed';
-    helper.style.opacity = '0';
-    helper.style.pointerEvents = 'none';
-    document.body.append(helper);
-    helper.select();
-    const ok = document.execCommand('copy');
-    helper.remove();
-    return Boolean(ok);
-  } catch {
-    return false;
-  }
 };
 
 // 「传入/传出的更改」行的文件列表随 HEAD、上游与合并基变化，按比较两端缓存；普通提交按 sha 缓存

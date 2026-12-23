@@ -485,7 +485,7 @@ const bootstrapPanel = () => {
   });
 
   // --- Toast 轻提示：就近显示在触发操作的控件旁 ---
-  const { show: showToast } = createToastController({ layerEl: toastContainerEl, createIcon });
+  const { show: showToast } = createToastController({ layerEl: toastContainerEl, createIcon, getT });
 
   // --- 界面内 DOM 对话框（严禁使用 window.confirm / alert / prompt） ---
   let activeModalCleanup = null;
