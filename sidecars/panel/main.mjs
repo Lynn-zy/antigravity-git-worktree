@@ -913,6 +913,7 @@ export async function bootPanelServer(cliArgs = process.argv.slice(2)) {
   let shuttingDown = false;
   let stopWatch = () => {};
   const shutdown = async (exitCode = 0) => {
+    process.exitCode = exitCode;
     if (shuttingDown) {
       if (exitCode !== 0) {
         process.exit(exitCode);
