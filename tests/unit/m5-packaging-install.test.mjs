@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  collectBackendReloadWatchFiles,
   removeSidecarPidFile,
+  startSelfReloadWatcher,
   writeSidecarPidFile,
 } from "../../sidecars/panel/main.mjs";
 
@@ -1347,3 +1349,163 @@ test(
     }
   },
 );
+
+test("Sidecar backend self-reload watcher debounces, tracks add/delete, and installEpipeGuard handles all error channels safely", async () => {
+  const watched = collectBackendReloadWatchFiles();
+  assert.ok(watched.some((filePath) => filePath.endsWith("plugin.json")));
+  assert.ok(watched.some((filePath) => filePath.endsWith("sidecar.json")));
+  assert.ok(watched.some((filePath) => filePath.endsWith("main.mjs")));
+  assert.ok(watched.some((filePath) => filePath.endsWith("sdk.mjs")));
+  assert.ok(watched.some((filePath) => filePath.endsWith("public-bundle.mjs")));
+  assert.ok(watched.some((filePath) => filePath.includes(`${path.sep}backend${path.sep}`)));
+  assert.equal(
+    watched.some((filePath) => filePath.includes(`${path.sep}public${path.sep}`)),
+    false,
+    "前端 public/* 已有内存热重编，不应纳入进程重启监听",
+  );
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ag_gw_reload_"));
+  const stopHandles = [];
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  try {
+    // 1. 验证真实防抖：未满 settleMs 不提前触发，连续写入重置计时，稳定满 settleMs 后触发一次
+    const debounceTarget = path.join(tempRoot, "debounce.mjs");
+    fs.writeFileSync(debounceTarget, "export const v = 1;\n", "utf8");
+    let debounceFired = 0;
+    stopHandles.push(
+      startSelfReloadWatcher(
+        [debounceTarget],
+        () => {
+          debounceFired += 1;
+        },
+        { pollIntervalMs: 30, settleMs: 180 },
+      ),
+    );
+
+    await wait(90);
+    assert.equal(debounceFired, 0);
+
+    fs.writeFileSync(debounceTarget, "export const v = 2;\n", "utf8");
+    await wait(90);
+    assert.equal(debounceFired, 0, "写入后未满 settleMs 不得提前触发");
+
+    // 连续写入应重置防抖计时，再等 90ms 仍不应触发
+    fs.writeFileSync(debounceTarget, "export const v = 3;\n", "utf8");
+    await wait(90);
+    assert.equal(debounceFired, 0, "连续写入重置防抖窗口后仍不应提前触发");
+
+    await wait(220);
+    assert.equal(debounceFired, 1, "文件稳定超过 settleMs 后应触发一次");
+
+    // 2. 验证静态清单下单个文件被删除不会令自重载静默失效
+    const keepFile = path.join(tempRoot, "keep.mjs");
+    const removedFile = path.join(tempRoot, "deprecated.mjs");
+    fs.writeFileSync(keepFile, "export const a = 1;\n", "utf8");
+    fs.writeFileSync(removedFile, "export const b = 1;\n", "utf8");
+    let deleteFired = 0;
+    stopHandles.push(
+      startSelfReloadWatcher(
+        [keepFile, removedFile],
+        () => {
+          deleteFired += 1;
+        },
+        { pollIntervalMs: 30, settleMs: 80 },
+      ),
+    );
+    fs.unlinkSync(removedFile);
+    fs.writeFileSync(keepFile, "export const a = 2;\n", "utf8");
+    await wait(240);
+    assert.equal(deleteFired, 1, "删除被监听文件后自重载仍应正常触发");
+
+    // 3. 验证动态清单函数能感知 backend/ 下新增模块文件
+    const mockRoot = path.join(tempRoot, "plugin");
+    const mockPanelDir = path.join(mockRoot, "sidecars", "panel");
+    const mockBackendDir = path.join(mockPanelDir, "backend");
+    fs.mkdirSync(mockBackendDir, { recursive: true });
+    for (const filePath of [
+      path.join(mockRoot, "plugin.json"),
+      path.join(mockPanelDir, "sidecar.json"),
+      path.join(mockPanelDir, "main.mjs"),
+      path.join(mockPanelDir, "sdk.mjs"),
+      path.join(mockPanelDir, "public-bundle.mjs"),
+      path.join(mockBackendDir, "existing.mjs"),
+    ]) {
+      fs.writeFileSync(filePath, "1\n", "utf8");
+    }
+    let dynamicFired = 0;
+    stopHandles.push(
+      startSelfReloadWatcher(
+        () => collectBackendReloadWatchFiles(mockPanelDir, mockRoot),
+        () => {
+          dynamicFired += 1;
+        },
+        { pollIntervalMs: 30, settleMs: 80 },
+      ),
+    );
+    await wait(90);
+    assert.equal(dynamicFired, 0);
+    fs.writeFileSync(path.join(mockBackendDir, "added.mjs"), "2\n", "utf8");
+    await wait(240);
+    assert.equal(dynamicFired, 1, "动态清单应能感知 backend/ 下新增的 .mjs 文件");
+
+    // 4. 验证 installEpipeGuard 忽略全通道 EPIPE，并对 stderr/stdout/unhandledRejection 非 EPIPE 仅触发一次且无重入循环
+    const mainUrl = new URL("../../sidecars/panel/main.mjs", import.meta.url).href;
+    const runGuardScript = (snippet) =>
+      spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { installEpipeGuard } from ${JSON.stringify(mainUrl)};\n${snippet}`,
+        ],
+        { encoding: "utf8" },
+      );
+
+    const stderrGuardCheck = runGuardScript(`
+      const calls = [];
+      installEpipeGuard((error) => { calls.push(error?.message ?? String(error)); });
+      const epipe = Object.assign(new Error('broken pipe'), { code: 'EPIPE' });
+      process.stdout.emit('error', epipe);
+      process.stderr.emit('error', epipe);
+      process.emit('uncaughtException', epipe);
+      process.emit('unhandledRejection', epipe);
+      if (calls.length !== 0) process.exit(2);
+
+      // 模拟 stderr 损坏后再次写入持续抛出 EBADF，验证无连锁重入
+      let cascade = 0;
+      process.stderr.write = () => {
+        cascade += 1;
+        if (cascade <= 3) {
+          queueMicrotask(() => process.stderr.emit('error', Object.assign(new Error('cascade-' + cascade), { code: 'EBADF' })));
+        }
+        return true;
+      };
+      process.stderr.emit('error', Object.assign(new Error('initial-ebadf'), { code: 'EBADF' }));
+      setTimeout(() => {
+        process.exit(calls.length === 1 && calls[0] === 'initial-ebadf' ? 0 : 3);
+      }, 60);
+    `);
+    assert.equal(stderrGuardCheck.status, 0, stderrGuardCheck.stderr);
+
+    const stdoutNonEpipeCheck = runGuardScript(`
+      let fatalCount = 0;
+      installEpipeGuard(() => { fatalCount += 1; });
+      process.stdout.emit('error', Object.assign(new Error('stdout-ebadf'), { code: 'EBADF' }));
+      process.exit(fatalCount === 1 ? 0 : 2);
+    `);
+    assert.equal(stdoutNonEpipeCheck.status, 0, stdoutNonEpipeCheck.stderr);
+
+    const rejectionNonEpipeCheck = runGuardScript(`
+      let fatalCount = 0;
+      installEpipeGuard(() => { fatalCount += 1; });
+      process.emit('unhandledRejection', new Error('real-rejection'));
+      process.exit(fatalCount === 1 ? 0 : 2);
+    `);
+    assert.equal(rejectionNonEpipeCheck.status, 0, rejectionNonEpipeCheck.stderr);
+  } finally {
+    for (const stop of stopHandles) {
+      stop();
+    }
+    cleanupTempDir(tempRoot);
+  }
+});

@@ -24,6 +24,136 @@ const PUBLIC_DIR = path.join(PANEL_DIR, 'public');
 const REPO_ROOT_DIR = path.resolve(PANEL_DIR, '..', '..');
 export const DEFAULT_SIDECAR_PID_PATH = path.join(REPO_ROOT_DIR, '.sidecar.pid');
 
+const SHUTDOWN_TIMEOUT_MS = 3_000;
+
+function isEpipeError(error) {
+  return error?.code === 'EPIPE';
+}
+
+/**
+ * 安装进程级 EPIPE 与未捕获异常守卫（Sidecar 与 Standalone 双模式共用），避免宿主重载或客户端断开管道时崩溃进程。
+ * 副作用：向全局 `process.stdout`、`process.stderr` 与 `process` 注册永久监听器；非 EPIPE 致命错误带重入保护，仅触发一次 `onFatal`。
+ *
+ * @param {(error: unknown) => void} [onFatal] 非 EPIPE 致命错误回调
+ * @returns {void}
+ */
+export function installEpipeGuard(onFatal = () => process.exit(1)) {
+  let handlingFatal = false;
+  const handleFatal = (error, skipStderrLog = false) => {
+    if (isEpipeError(error) || handlingFatal) return;
+    handlingFatal = true;
+    if (!skipStderrLog) {
+      try {
+        console.error('[antigravity-git-worktree] Fatal unhandled error:', error);
+      } catch {
+        // 忽略二次管道写入错误
+      }
+    }
+    onFatal(error);
+  };
+
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.on('error', (error) => {
+      if (isEpipeError(error)) return;
+      handleFatal(error, stream === process.stderr);
+    });
+  }
+  process.on('uncaughtException', (error) => handleFatal(error, false));
+  process.on('unhandledRejection', (error) => handleFatal(error, false));
+}
+
+/**
+ * 收集需要重启 Node 进程才能生效的后端运行时文件清单（前端 public/* 已由 public-bundle.mjs 热重编，不纳入监听）。
+ *
+ * @param {string} [panelDir=PANEL_DIR] 面板目录绝对路径
+ * @param {string} [repoRootDir=REPO_ROOT_DIR] 插件根目录绝对路径
+ * @returns {string[]} 需监听的文件绝对路径列表
+ */
+export function collectBackendReloadWatchFiles(panelDir = PANEL_DIR, repoRootDir = REPO_ROOT_DIR) {
+  const files = [
+    path.join(repoRootDir, 'plugin.json'),
+    path.join(panelDir, 'sidecar.json'),
+    path.join(panelDir, 'main.mjs'),
+    path.join(panelDir, 'sdk.mjs'),
+    path.join(panelDir, 'public-bundle.mjs'),
+  ];
+  const backendDir = path.join(panelDir, 'backend');
+  try {
+    const backendFiles = fs
+      .readdirSync(backendDir)
+      .filter((name) => name.endsWith('.mjs'))
+      .sort()
+      .map((name) => path.join(backendDir, name));
+    files.push(...backendFiles);
+  } catch {
+    // 忽略目录暂不可读情况
+  }
+  return files;
+}
+
+function captureWatchSnapshot(watchFilesOrResolver) {
+  const watchFiles =
+    typeof watchFilesOrResolver === 'function' ? watchFilesOrResolver() : watchFilesOrResolver;
+  const entries = [];
+  for (const filePath of watchFiles) {
+    try {
+      const stat = fs.statSync(filePath);
+      entries.push([filePath, stat.mtimeMs, stat.size]);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        entries.push([filePath, null, null]);
+        continue;
+      }
+      return null;
+    }
+  }
+  return JSON.stringify(entries);
+}
+
+/**
+ * 启动后端文件变更防抖轮询（仅在 Sidecar 模式下启用）：文件增删改并稳定后触发优雅退出，交由宿主按 restart_policy 拉起新版。
+ *
+ * @param {string[] | (() => string[])} watchFilesOrResolver 待监测的文件绝对路径列表，或每次轮询重新收集文件清单的函数
+ * @param {() => void} onChanged 变更稳定后的回调
+ * @param {{ pollIntervalMs?: number, settleMs?: number }} [options] 轮询间隔与防抖稳定时长
+ * @returns {() => void} 停止轮询的清理函数
+ */
+export function startSelfReloadWatcher(
+  watchFilesOrResolver,
+  onChanged,
+  { pollIntervalMs = 1500, settleMs = 1200 } = {},
+) {
+  let baseline = captureWatchSnapshot(watchFilesOrResolver);
+  let pendingSnapshot = null;
+  let pendingSince = 0;
+
+  const timer = setInterval(() => {
+    const current = captureWatchSnapshot(watchFilesOrResolver);
+    if (current === null) return;
+    if (baseline === null) {
+      baseline = current;
+      return;
+    }
+    if (current === baseline) {
+      pendingSnapshot = null;
+      return;
+    }
+    if (current !== pendingSnapshot) {
+      pendingSnapshot = current;
+      pendingSince = Date.now();
+      return;
+    }
+    if (Date.now() - pendingSince < settleMs) {
+      return;
+    }
+    clearInterval(timer);
+    onChanged();
+  }, pollIntervalMs);
+
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 /**
  * 将当前运行中的 Sidecar 进程 PID、启动时间戳与可执行文件路径写入 `.sidecar.pid`，供安装脚本精准重启。
  *
@@ -762,6 +892,11 @@ export async function startStandaloneServer(options = {}) {
  * @returns {Promise<ReturnType<typeof startSidecarServer> | ReturnType<typeof startStandaloneServer>>} 启动后的服务控制器
  */
 export async function bootPanelServer(cliArgs = process.argv.slice(2)) {
+  let shutdownImpl = (exitCode) => process.exit(exitCode);
+  installEpipeGuard(() => {
+    void shutdownImpl(1);
+  });
+
   const isSidecar = Boolean(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT);
   const instance = isSidecar
     ? await startSidecarServer()
@@ -776,24 +911,41 @@ export async function bootPanelServer(cliArgs = process.argv.slice(2)) {
   }
 
   let shuttingDown = false;
-  const shutdown = async () => {
+  let stopWatch = () => {};
+  const shutdown = async (exitCode = 0) => {
     if (shuttingDown) {
+      if (exitCode !== 0) {
+        process.exit(exitCode);
+      }
       return;
     }
     shuttingDown = true;
+    stopWatch();
     if (isSidecar) {
       removeSidecarPidFile();
     }
+    const forceExitTimer = setTimeout(() => process.exit(exitCode), SHUTDOWN_TIMEOUT_MS);
+    forceExitTimer.unref();
     try {
       await instance.close();
     } finally {
-      process.exit(0);
+      clearTimeout(forceExitTimer);
+      process.exit(exitCode);
     }
   };
+  shutdownImpl = shutdown;
 
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', () => {
+    void shutdown(0);
+  });
+  process.once('SIGTERM', () => {
+    void shutdown(0);
+  });
   if (isSidecar) {
+    // 仅在宿主托管的 Sidecar 模式下启用后端自重载；Standalone 模式下无宿主拉起机制，绝不可自动退出
+    stopWatch = startSelfReloadWatcher(() => collectBackendReloadWatchFiles(), () => {
+      void shutdown(0);
+    });
     process.once('exit', () => removeSidecarPidFile());
   }
 
