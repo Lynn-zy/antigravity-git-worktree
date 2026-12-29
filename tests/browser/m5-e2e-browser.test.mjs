@@ -2655,3 +2655,137 @@ test('M5 端到端浏览器回归（场景 C：首屏、切仓与切回窗口自
   assert.deepEqual(sceneCErrors.pageErrors, [], `Scenario C had page errors: ${sceneCErrors.pageErrors.join('; ')}`);
   await page.close();
 });
+
+test('M5 端到端浏览器回归（场景 D：外部提交、部分提交与合并冲突后自动清除空提交说明校验提示）', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'm5-e2e-scene-d-'));
+  const repoDir = path.join(tempRoot, 'local-repo');
+  const browser = await launchHeadlessBrowser({ width: 460, height: 760 });
+
+  await initConfiguredRepo(repoDir, 'main');
+  writeRepoFile(repoDir, 'a.txt', 'base\n');
+  writeRepoFile(repoDir, 'b.txt', 'base\n');
+  await execGit(['add', '-A'], repoDir);
+  await execGit(['commit', '-m', 'init'], repoDir);
+
+  await execGit(['checkout', '-b', 'feature'], repoDir);
+  writeRepoFile(repoDir, 'a.txt', 'feature\n');
+  await execGit(['add', '--', 'a.txt'], repoDir);
+  await execGit(['commit', '-m', 'feature: edit a'], repoDir);
+
+  await execGit(['checkout', 'main'], repoDir);
+  writeRepoFile(repoDir, 'a.txt', 'main\n');
+  await execGit(['add', '--', 'a.txt'], repoDir);
+  await execGit(['commit', '-m', 'main: edit a'], repoDir);
+
+  const server = await spawnPanelServer({
+    workspacePaths: [repoDir],
+    preferencesDir: path.join(tempRoot, 'prefs'),
+  });
+
+  t.after(async () => {
+    await server.close();
+    await browser.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const page = await browser.newPage({ width: 460, height: 760 });
+  await page.navigate(server.url);
+  await page.waitFor(
+    `document.querySelector('[data-testid="commit-primary-btn"]')?.dataset.actionState === 'clean-disabled'`,
+    { description: 'initial clean repo loaded', timeoutMs: 12_000 },
+  );
+
+  const readValidationState = () => page.evaluate(`(() => {
+    const input = document.querySelector('[data-testid="commit-message-input"]');
+    const msg = document.querySelector('[data-testid="commit-validation-msg"]');
+    return {
+      hasErrorClass: input.classList.contains('has-error'),
+      msgVisible: !msg.classList.contains('hidden'),
+      focused: document.activeElement === input,
+    };
+  })()`);
+
+  // 1) 工作区有更改 -> 空说明点提交触发校验 -> 终端完整提交变干净（clean-disabled）后校验提示清除，再次改动不复活
+  writeRepoFile(repoDir, 'a.txt', 'main-dirty\n');
+  await page.waitFor(
+    `document.querySelector('[data-testid="commit-primary-btn"]')?.dataset.actionState === 'commit'`,
+    { description: 'dirty repo shows commit button', timeoutMs: 10_000 },
+  );
+  await page.clickSelector('[data-testid="commit-primary-btn"]');
+  assert.deepEqual(await readValidationState(), { hasErrorClass: true, msgVisible: true, focused: true });
+
+  await execGit(['add', '--', 'a.txt'], repoDir);
+  await execGit(['commit', '-m', 'cli: full commit'], repoDir);
+  await page.waitFor(
+    `document.querySelector('[data-testid="commit-primary-btn"]')?.dataset.actionState === 'clean-disabled'`,
+    { description: 'watcher refreshed clean state after CLI commit', timeoutMs: 10_000 },
+  );
+  assert.deepEqual(
+    await readValidationState(),
+    { hasErrorClass: false, msgVisible: false, focused: true },
+    '终端提交清空变更后不得残留空提交说明校验提示',
+  );
+
+  writeRepoFile(repoDir, 'a.txt', 'next-dirty\n');
+  await page.waitFor(
+    `document.querySelector('[data-testid="commit-primary-btn"]')?.dataset.actionState === 'commit'`,
+    { description: 'subsequent edit shows commit button again', timeoutMs: 10_000 },
+  );
+  assert.deepEqual(
+    { ...(await readValidationState()), focused: undefined },
+    { hasErrorClass: false, msgVisible: false, focused: undefined },
+    '再次产生改动后不得重新弹出旧的校验提示',
+  );
+
+  // 2) 部分外部提交（HEAD 变化但仍有未提交文件 a.txt）：校验提示同样应清除
+  writeRepoFile(repoDir, 'b.txt', 'b-dirty\n');
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="change-file-unstaged"][data-file-path="b.txt"]'))`,
+    { description: 'b.txt appears in unstaged changes', timeoutMs: 10_000 },
+  );
+  await page.clickSelector('[data-testid="commit-primary-btn"]');
+  assert.deepEqual(await readValidationState(), { hasErrorClass: true, msgVisible: true, focused: true });
+
+  await execGit(['add', '--', 'b.txt'], repoDir);
+  await execGit(['commit', '-m', 'cli: partial commit'], repoDir);
+  await page.waitFor(
+    `!document.querySelector('[data-testid="change-file-unstaged"][data-file-path="b.txt"]')
+      && !document.querySelector('[data-testid="change-file-staged"][data-file-path="b.txt"]')
+      && Boolean(document.querySelector('[data-testid="change-file-unstaged"][data-file-path="a.txt"]'))`,
+    { description: 'partial CLI commit refreshed changes with a.txt remaining', timeoutMs: 10_000 },
+  );
+  assert.deepEqual(
+    { ...(await readValidationState()), focused: undefined },
+    { hasErrorClass: false, msgVisible: false, focused: undefined },
+    'HEAD 推进后即使仍有其他未提交文件，也应清除旧的空提交说明校验提示',
+  );
+
+  // 3) HEAD 未变但出现合并冲突（conflict-blocked）：校验提示也应清除
+  await execGit(['checkout', '--', 'a.txt'], repoDir);
+  writeRepoFile(repoDir, 'scratch.txt', 'untracked\n');
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="change-file-unstaged"][data-file-path="scratch.txt"]'))
+      && !document.querySelector('[data-testid="change-file-unstaged"][data-file-path="a.txt"]')`,
+    { description: 'scratch.txt ready for conflict test', timeoutMs: 10_000 },
+  );
+  await page.clickSelector('[data-testid="commit-primary-btn"]');
+  assert.deepEqual(await readValidationState(), { hasErrorClass: true, msgVisible: true, focused: true });
+
+  await execGit(['merge', 'feature'], repoDir).catch(() => {
+    // 预期产生合并冲突
+  });
+  await page.waitFor(
+    `document.querySelector('[data-testid="commit-primary-btn"]')?.dataset.actionState === 'conflict-blocked'`,
+    { description: 'watcher refreshed conflict-blocked state', timeoutMs: 10_000 },
+  );
+  assert.deepEqual(
+    { ...(await readValidationState()), focused: undefined },
+    { hasErrorClass: false, msgVisible: false, focused: undefined },
+    '进入冲突阻断状态后不得残留空提交说明校验提示',
+  );
+
+  const sceneDErrors = page.getErrors();
+  assert.deepEqual(sceneDErrors.consoleErrors, [], `Scenario D had console errors: ${sceneDErrors.consoleErrors.join('; ')}`);
+  assert.deepEqual(sceneDErrors.pageErrors, [], `Scenario D had page errors: ${sceneDErrors.pageErrors.join('; ')}`);
+  await page.close();
+});

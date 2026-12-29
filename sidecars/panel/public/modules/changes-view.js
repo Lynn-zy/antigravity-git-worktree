@@ -187,6 +187,7 @@ export const createChangesView = (elements, deps) => {
   };
 
   let showValidationError = false;
+  let lastHeadOid = undefined;
   let latestRenderState = null;
   let groupViews = [];
 
@@ -726,6 +727,9 @@ export const createChangesView = (elements, deps) => {
 
     groupViews = [];
     if (!activeRepo) {
+      lastHeadOid = undefined;
+      showValidationError = false;
+      syncValidationUi(t);
       bannersEl.classList.add('hidden');
       composerEl.classList.add('hidden');
       groupsEl.replaceChildren();
@@ -739,6 +743,9 @@ export const createChangesView = (elements, deps) => {
     renderBanners({ activeRepo, changes, t });
 
     if (activeRepo.isBare) {
+      lastHeadOid = undefined;
+      showValidationError = false;
+      syncValidationUi(t);
       composerEl.classList.add('hidden');
       groupsEl.replaceChildren();
       return;
@@ -751,9 +758,17 @@ export const createChangesView = (elements, deps) => {
       : t('commit.placeholder', { shortcut: commitShortcut });
     textareaEl.setAttribute('aria-label', t('commit.inputAria'));
     textareaEl.disabled = pendingOp === 'commit';
-    syncValidationUi(t);
+
+    const headOid = activeRepo.headOid ?? null;
+    const headChanged = lastHeadOid !== undefined && headOid !== lastHeadOid;
+    lastHeadOid = headOid;
 
     const btnState = computePrimaryButtonState({ activeRepo, changes, pendingOp, t });
+    // 工作区不再可提交（变干净/冲突）或 HEAD 已推进（外部部分提交等）时，之前的空说明校验提示已失效
+    if (btnState.action !== 'commit' || headChanged) {
+      showValidationError = false;
+    }
+    syncValidationUi(t);
     const primaryIcon = PRIMARY_ICON_BY_ACTION[btnState.action];
     primaryLabelEl.textContent = btnState.label;
     const countEls = btnState.counts.map(({ value, icon }) => {
@@ -824,6 +839,7 @@ export const createChangesView = (elements, deps) => {
    * 原焦点属于上一个 Worktree，不释放会在重渲染时按行号还原到新列表里，把列表又滚下去。
    */
   const handleWorktreeSwitch = () => {
+    lastHeadOid = undefined;
     clearDraft();
     groupsEl.scrollTop = 0;
     if (groupsEl.contains(doc.activeElement)) doc.activeElement.blur();
