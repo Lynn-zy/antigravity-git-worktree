@@ -3,6 +3,16 @@
   "displayName": "Git Graph",
   "version": "0.1.0",
   "description": "VS Code-style Source Control and inline SVG Commit Graph in the Antigravity Auxiliary Pane.",
+  "author": {
+    "name": "Lynn-zy",
+    "url": "https://github.com/Lynn-zy"
+  },
+  "homepage": "https://github.com/Lynn-zy/antigravity-git-worktree",
+  "repository": "https://github.com/Lynn-zy/antigravity-git-worktree",
   "logo": "assets/logo.svg",
-  "repository": "https://github.com/Lynn-zy/antigravity-git-worktree"
+  "suggestedPrompts": [
+    "打开 Git Graph 侧边栏查看当前 Worktree 的提交图与变更",
+    "帮我检查当前仓库的暂存区和未跟踪文件改动",
+    "总结当前分支最近的提交记录"
+  ]
 }

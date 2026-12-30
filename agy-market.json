@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "pluginRoot": ".",
+  "categories": ["developer-tools"],
+  "tags": ["git", "git-graph", "git-worktree", "source-control", "sidecar"],
+  "platforms": ["win32", "darwin", "linux"]
+}
