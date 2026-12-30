@@ -3,16 +3,19 @@ export const MAX_WAIT_TIMEOUT_MS = 20_000;
 export const DEFAULT_WAIT_TIMEOUT_MS = 20_000;
 export const MAX_EVENT_WAITERS = 8;
 const MAX_TRACKED_SCOPES = 64;
+const VALID_REFRESH_LEVELS = new Set(['locale', 'status', 'full']);
 
 /**
  * 内存变更事件总线，维护单调递增 `revision`、按工作区作用域隔离的变更版本并协调挂起式长轮询请求。
- * 每次变更带刷新级别：`status` 只影响工作区变更列表与分支状态，`full` 还影响提交图谱与远端。
+ * 每次变更带刷新级别（按优先级递增）：`locale` 仅同步跨会话界面语言，`status` 影响工作区变更列表与分支状态，`full` 还影响提交图谱与远端。
  * 支持最多 8 个并发等待者，超限提前唤醒最旧者返回 `refresh: 'none'`，避免内存与连接泄漏。
  */
 export class EventBus {
   #revision = 1;
+  #latestStatusRevision = 1;
   #latestFullRevision = 1;
   #globalBroadcastRevision = 1;
+  #globalStatusBroadcastRevision = 1;
   #globalFullBroadcastRevision = 1;
   #scopeRevisions = new Map();
   #waiters = [];
@@ -30,8 +33,10 @@ export class EventBus {
     this.#revision = Number.isInteger(options.initialRevision) && options.initialRevision >= 0
       ? options.initialRevision
       : 1;
+    this.#latestStatusRevision = this.#revision;
     this.#latestFullRevision = this.#revision;
     this.#globalBroadcastRevision = this.#revision;
+    this.#globalStatusBroadcastRevision = this.#revision;
     this.#globalFullBroadcastRevision = this.#revision;
     this.#minTimeoutMs = options.minTimeoutMs ?? MIN_WAIT_TIMEOUT_MS;
     this.#maxTimeoutMs = options.maxTimeoutMs ?? MAX_WAIT_TIMEOUT_MS;
@@ -71,32 +76,40 @@ export class EventBus {
 
   /**
    * 计算客户端从 `sinceRevision` 之后需要做哪一级刷新：没有新变更为 `none`，
-   * 新变更全部是 `status` 级为 `status`，其中有任意一次 `full` 级变更为 `full`。
+   * 仅语言变更为 `locale`，含 `status` 级变更为 `status`，含任意 `full` 级变更为 `full`。
    *
    * @param {string | null | undefined} scopeKey 可选工作区标识（`workspaceKey`）
    * @param {number} sinceRevision 客户端已同步到的版本号
-   * @returns {'none' | 'status' | 'full'} 需要的刷新级别
+   * @returns {'none' | 'locale' | 'status' | 'full'} 需要的刷新级别
    */
   pendingRefresh(scopeKey, sinceRevision) {
     if (this.getRevision(scopeKey) <= sinceRevision) {
       return 'none';
     }
-    return this.#getFullRevision(scopeKey) > sinceRevision ? 'full' : 'status';
+    if (this.#getFullRevision(scopeKey) > sinceRevision) {
+      return 'full';
+    }
+    return this.#getStatusRevision(scopeKey) > sinceRevision ? 'status' : 'locale';
   }
 
   /**
    * 递增内存 `revision` 并立即唤醒匹配作用域（或全局）的挂起长轮询等待者。
    *
-   * @param {{ scopeKeys?: string[] | null, refresh?: 'status' | 'full' }} [options] 受影响工作区集合（省略时全局广播）与刷新级别（默认 `full`）
+   * @param {{ scopeKeys?: string[] | null, refresh?: 'locale' | 'status' | 'full' }} [options] 受影响工作区集合（省略时全局广播）与刷新级别（默认 `full`）
    * @returns {{ revision: number }} 更新后的版本号
    */
   bumpRevision(options = {}) {
-    const isFull = (options.refresh ?? 'full') === 'full';
+    const refresh = VALID_REFRESH_LEVELS.has(options.refresh) ? options.refresh : 'full';
+    const isFull = refresh === 'full';
+    const isStatusOrHigher = isFull || refresh === 'status';
     const validScopeKeys = Array.isArray(options.scopeKeys)
       ? options.scopeKeys.filter(isScopeKey)
       : [];
 
     this.#revision += 1;
+    if (isStatusOrHigher) {
+      this.#latestStatusRevision = this.#revision;
+    }
     if (isFull) {
       this.#latestFullRevision = this.#revision;
     }
@@ -104,11 +117,14 @@ export class EventBus {
     if (validScopeKeys.length > 0) {
       const scopeSet = new Set(validScopeKeys);
       for (const key of scopeSet) {
-        this.#recordScopeRevision(key, isFull);
+        this.#recordScopeRevision(key, isStatusOrHigher, isFull);
       }
       this.#flushWaiters((waiter) => waiter.scopeKey === null || scopeSet.has(waiter.scopeKey));
     } else {
       this.#globalBroadcastRevision = this.#revision;
+      if (isStatusOrHigher) {
+        this.#globalStatusBroadcastRevision = this.#revision;
+      }
       if (isFull) {
         this.#globalFullBroadcastRevision = this.#revision;
       }
@@ -131,11 +147,11 @@ export class EventBus {
   }
 
   /**
-   * 挂起等待仓库变化或直到超时。
+   * 挂起等待仓库或跨会话语言变化，或直到超时。
    * 若目标作用域在 `sinceRevision` 之后已有变更，则立即返回对应刷新级别。
    *
    * @param {{ sinceRevision: number, timeoutMs?: number, signal?: AbortSignal, scopeKey?: string | null }} options 等待参数
-   * @returns {Promise<{ revision: number, refresh: 'none' | 'status' | 'full' }>} 等待结果
+   * @returns {Promise<{ revision: number, refresh: 'none' | 'locale' | 'status' | 'full' }>} 等待结果
    */
   waitForEvent(options) {
     const sinceRevision = options?.sinceRevision ?? 0;
@@ -214,11 +230,29 @@ export class EventBus {
     }
   }
 
-  #getFullRevision(scopeKey) {
+  #getLevelRevision(scopeKey, field, globalField, latestValue) {
     if (isScopeKey(scopeKey)) {
-      return Math.max(this.#globalFullBroadcastRevision, this.#scopeRevisions.get(scopeKey)?.fullRevision ?? 0);
+      return Math.max(globalField, this.#scopeRevisions.get(scopeKey)?.[field] ?? 0);
     }
-    return this.#latestFullRevision;
+    return latestValue;
+  }
+
+  #getStatusRevision(scopeKey) {
+    return this.#getLevelRevision(
+      scopeKey,
+      'statusRevision',
+      this.#globalStatusBroadcastRevision,
+      this.#latestStatusRevision,
+    );
+  }
+
+  #getFullRevision(scopeKey) {
+    return this.#getLevelRevision(
+      scopeKey,
+      'fullRevision',
+      this.#globalFullBroadcastRevision,
+      this.#latestFullRevision,
+    );
   }
 
   #resultFor(scopeKey, sinceRevision) {
@@ -228,11 +262,12 @@ export class EventBus {
     };
   }
 
-  #recordScopeRevision(scopeKey, isFull) {
+  #recordScopeRevision(scopeKey, isStatusOrHigher, isFull) {
     const previous = this.#scopeRevisions.get(scopeKey);
     this.#scopeRevisions.delete(scopeKey);
     this.#scopeRevisions.set(scopeKey, {
       revision: this.#revision,
+      statusRevision: isStatusOrHigher ? this.#revision : (previous?.statusRevision ?? 0),
       fullRevision: isFull ? this.#revision : (previous?.fullRevision ?? 0),
     });
     while (this.#scopeRevisions.size > MAX_TRACKED_SCOPES) {

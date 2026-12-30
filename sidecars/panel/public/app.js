@@ -479,6 +479,23 @@ const bootstrapPanel = () => {
   document.documentElement.lang = state.effectiveLocale;
   const getT = () => createTranslator(state.effectiveLocale);
 
+  const persistLocalPrefs = () => {
+    safeWriteLocalPrefs({
+      locale: state.prefLocale,
+      graphScope: state.graphScope ?? 'auto',
+      splitRatio: state.splitRatio,
+    });
+  };
+
+  const applyLocaleState = (nextLocale) => {
+    const nextEffective = resolveLocale(nextLocale);
+    const changed = state.prefLocale !== nextLocale || state.effectiveLocale !== nextEffective;
+    state.prefLocale = nextLocale;
+    state.effectiveLocale = nextEffective;
+    document.documentElement.lang = state.effectiveLocale;
+    return changed;
+  };
+
   const apiClient = createApiClient({
     getLocale: () => state.effectiveLocale,
     getWorkspaceUris: () => state.workspaceUris,
@@ -684,17 +701,15 @@ const bootstrapPanel = () => {
     }
   };
 
-  // --- 偏好防抖持久化 ---
+  // --- 偏好防抖持久化（graphScope / splitRatio）与语言即时持久化 ---
   let pendingPrefsPatch = {};
   let prefsDebounceTimer = null;
+  let inFlightLocaleSaves = 0;
+  let needsLocaleResyncAfterSave = false;
 
   const scheduleSavePreferences = (patch, delayMs = 180) => {
     pendingPrefsPatch = { ...pendingPrefsPatch, ...patch };
-    safeWriteLocalPrefs({
-      locale: state.prefLocale,
-      graphScope: state.graphScope ?? 'auto',
-      splitRatio: state.splitRatio,
-    });
+    persistLocalPrefs();
     if (prefsDebounceTimer !== null) {
       window.clearTimeout(prefsDebounceTimer);
     }
@@ -706,6 +721,42 @@ const bootstrapPanel = () => {
         // 偏好写入失败不打断用户当前工作流
       });
     }, delayMs);
+  };
+
+  const saveLocalePreference = (nextLocale) => {
+    persistLocalPrefs();
+    inFlightLocaleSaves += 1;
+    void apiClient.savePreferences({ locale: nextLocale })
+      .catch(() => {
+        // 语言偏好写入失败不打断用户当前工作流
+      })
+      .finally(() => {
+        inFlightLocaleSaves = Math.max(0, inFlightLocaleSaves - 1);
+        if (inFlightLocaleSaves === 0 && needsLocaleResyncAfterSave) {
+          needsLocaleResyncAfterSave = false;
+          if (!document.hidden && state.hasLoadedInitial && !snapshotAbortController && !state.pendingOp) {
+            void loadSnapshot({ forceRefresh: false });
+          }
+        }
+      });
+  };
+
+  const applySyncedLocale = (incomingLocale, { shouldRender = true } = {}) => {
+    if (typeof incomingLocale !== 'string' || !incomingLocale) return false;
+    if (inFlightLocaleSaves > 0) {
+      // 本地语言写盘在途期间收到不同服务端语言时，等本地写盘落定后再以服务端权威状态对账，避免旧回显覆写或丢事件
+      if (incomingLocale !== state.prefLocale) {
+        needsLocaleResyncAfterSave = true;
+      }
+      return false;
+    }
+    const changed = applyLocaleState(incomingLocale);
+    if (!changed) return false;
+    persistLocalPrefs();
+    if (shouldRender) {
+      renderAll();
+    }
+    return true;
   };
 
   // --- 宿主文件打开 ---
@@ -727,6 +778,7 @@ const bootstrapPanel = () => {
   let eventsLoopActive = false;
   let eventsRestartTimer = null;
   let eventsBackoffMs = 1200;
+  let pendingLayoutSync = false;
 
   const abortEventsWait = () => {
     eventsLoopToken += 1;
@@ -782,6 +834,7 @@ const bootstrapPanel = () => {
       for (const end of endProgress) end();
       state.pendingOp = null;
       renderAll();
+      drainPendingLayoutSync();
     }
   };
 
@@ -924,10 +977,8 @@ const bootstrapPanel = () => {
       onSwitchLanguage: () => {
         const nextLocale = state.effectiveLocale === 'zh-CN' ? 'en' : 'zh-CN';
         state.userOverrodeLocale = true;
-        state.prefLocale = nextLocale;
-        state.effectiveLocale = resolveLocale(nextLocale);
-        document.documentElement.lang = state.effectiveLocale;
-        scheduleSavePreferences({ locale: nextLocale }, 80);
+        applyLocaleState(nextLocale);
+        saveLocalePreference(nextLocale);
         renderAll();
       },
       onLoadCommitDetail: (params) => apiClient.fetchCommitDetail(params),
@@ -1226,6 +1277,12 @@ const bootstrapPanel = () => {
 
             const refresh = eventRes?.refresh ?? 'none';
             if (refresh === 'none') continue;
+            // 仅跨会话语言变化时直接更新界面语言并推进版本号，不重跑任何 Git 查询
+            if (refresh === 'locale') {
+              state.revision = Number(eventRes?.revision ?? state.revision);
+              applySyncedLocale(eventRes?.locale);
+              continue;
+            }
             // 只有工作区文件变化时只刷新上区，留在当前循环继续等待；失败时回退到完整快照
             if (refresh === 'status' && state.snapshot?.activeRepo?.worktreePath && await refreshStatus()) {
               continue;
@@ -1287,10 +1344,12 @@ const bootstrapPanel = () => {
     if (reqSeq !== snapshotRequestSeq || state.snapshot?.workspaceKey !== result.workspaceKey) return false;
 
     state.revision = Number(result.revision ?? state.revision);
-    // 反复保存已修改的文件时 status 结果不变；变更上千条时整表重建要数百毫秒，结果相同就不重绘
+    const localeChanged = applySyncedLocale(result.locale, { shouldRender: false });
+    // 反复保存已修改的文件时 status 结果不变；变更上千条时整表重建要数百毫秒，结果与语言都相同就不重绘
     const current = state.snapshot;
-    if (JSON.stringify([result.activeRepo, result.changes, result.watchState])
+    if (!localeChanged && JSON.stringify([result.activeRepo, result.changes, result.watchState])
       === JSON.stringify([current.activeRepo, current.changes, current.watchState])) {
+      drainPendingLayoutSync();
       return true;
     }
 
@@ -1301,6 +1360,7 @@ const bootstrapPanel = () => {
       watchState: result.watchState,
     };
     renderAll();
+    drainPendingLayoutSync();
     return true;
   };
 
@@ -1381,9 +1441,7 @@ const bootstrapPanel = () => {
       state.hasSyncedInitialPrefs = true;
       const prefs = nextSnapshot?.preferences;
       if (!state.userOverrodeLocale && prefs?.locale) {
-        state.prefLocale = prefs.locale;
-        state.effectiveLocale = resolveLocale(state.prefLocale);
-        document.documentElement.lang = state.effectiveLocale;
+        applyLocaleState(prefs.locale);
       }
       if (!state.userOverrodeSplit && Number.isFinite(prefs?.splitRatio)) {
         state.splitRatio = clampSplitRatio(prefs.splitRatio);
@@ -1399,14 +1457,25 @@ const bootstrapPanel = () => {
           return true;
         }
       }
-    } else if (!state.graphScope && nextSnapshot?.graph?.scope) {
-      state.graphScope = nextSnapshot.graph.scope;
+    } else {
+      // 首次初始化后仅同步跨会话语言变更，保留各会话独立的 graphScope 与 splitRatio
+      applySyncedLocale(nextSnapshot?.preferences?.locale, { shouldRender: false });
+      if (!state.graphScope && nextSnapshot?.graph?.scope) {
+        state.graphScope = nextSnapshot.graph.scope;
+      }
     }
 
     renderAll();
     restartEventsWaitLoop();
     if (shouldAutoFetch && nextRepo) {
       void autoFetchController.trigger(nextRepo);
+    }
+    if (pendingLayoutSync && !document.hidden && isPanelLaidOut() && !snapshotAbortController && !state.pendingOp) {
+      // 本次 loadSnapshot 本身已经同步了最新状态，仅补一次可能滞后的 autoFetch
+      pendingLayoutSync = false;
+      if (!shouldAutoFetch && nextRepo) {
+        void autoFetchController.trigger(nextRepo);
+      }
     }
     return true;
   };
@@ -1445,13 +1514,50 @@ const bootstrapPanel = () => {
     },
   });
 
+  const isPanelLaidOut = () => window.innerWidth > 0 && window.innerHeight > 0;
+  let lastLaidOut = isPanelLaidOut();
+
+  const drainPendingLayoutSync = () => {
+    if (
+      !pendingLayoutSync ||
+      document.hidden ||
+      !isPanelLaidOut() ||
+      !state.hasLoadedInitial ||
+      snapshotAbortController ||
+      state.pendingOp
+    ) {
+      return;
+    }
+    pendingLayoutSync = false;
+    void loadSnapshot({ forceRefresh: false, autoFetch: true });
+  };
+
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       abortEventsWait();
     } else if (state.hasLoadedInitial) {
+      pendingLayoutSync = false;
       void loadSnapshot({ forceRefresh: false, autoFetch: true });
     }
   });
+
+  // 应用内切换会话时主窗口未隐藏（document.hidden 仍为 false），面板从 0x0 恢复可见时主动兜底同步快照与语言
+  const handleLayoutVisibility = () => {
+    const nowLaidOut = isPanelLaidOut();
+    if (!lastLaidOut && nowLaidOut) {
+      if (state.hasLoadedInitial) {
+        pendingLayoutSync = true;
+        drainPendingLayoutSync();
+      }
+    }
+    lastLaidOut = nowLaidOut;
+  };
+  window.addEventListener('resize', handleLayoutVisibility);
+  let resizeObserver = null;
+  if (typeof ResizeObserver === 'function') {
+    resizeObserver = new ResizeObserver(handleLayoutVisibility);
+    resizeObserver.observe(document.documentElement);
+  }
 
   window.addEventListener('focus', () => {
     if (document.hidden || !state.hasLoadedInitial) {
@@ -1472,6 +1578,7 @@ const bootstrapPanel = () => {
 
   window.addEventListener('beforeunload', () => {
     workspaceController.dispose();
+    resizeObserver?.disconnect();
     abortEventsWait();
     snapshotAbortController?.abort();
   });

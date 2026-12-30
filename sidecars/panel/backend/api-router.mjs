@@ -399,10 +399,9 @@ export function createApiRouter(deps) {
       snapshotCache.delete(cacheKey);
       return null;
     }
-    if (
-      eventBus.getRevision(entry.workspaceKey) !== entry.revision ||
-      eventBus.pendingRefresh(entry.workspaceKey, entry.revision) !== 'none'
-    ) {
+    // 仅 status/full 级仓库变化会使 Git 快照缓存失效；仅语言偏好变化不影响仓库数据，仍可复用缓存并返回最新 preferences
+    const pending = eventBus.pendingRefresh(entry.workspaceKey, entry.revision);
+    if (pending === 'status' || pending === 'full') {
       snapshotCache.delete(cacheKey);
       return null;
     }
@@ -430,6 +429,8 @@ export function createApiRouter(deps) {
       throw new AppError(ERROR_CODES.INVALID_REQUEST, 'graphLimit must be a positive number.');
     }
 
+    // 在读取偏好与启动只读 Git 查询前先锁定基准 revision，确保返回的 preferences 与 revision 一致
+    const snapshotStartRevision = eventBus.revision;
     const preferences = await preferencesStore.load();
     const graphScope = body.graphScope ?? preferences.graphScope ?? 'auto';
     const graphLimit = body.graphLimit ?? DEFAULT_GRAPH_LIMIT;
@@ -475,17 +476,19 @@ export function createApiRouter(deps) {
           lastDiscoveredSummaries = entry.snapshotData.repositories;
           currentActiveRepo = entry.activeRepo;
         }
+        // 先锁定当前 revision 再重新读取偏好，确保返回偏好不落后于该 revision，避免前端漏掉语言变更
+        const cachedRevision = eventBus.getRevision(entry.workspaceKey);
+        const latestPreferences = await preferencesStore.load();
         return {
           ...entry.snapshotData,
+          revision: cachedRevision,
           watchState,
-          preferences,
+          preferences: latestPreferences,
         };
       }
     }
 
-    // 在启动只读 Git 查询前锁定基准 revision，并在发现目标仓库后、执行 git status 前立即挂载 watcher，
-    // 防止冷启动/切仓期间 git status 与 watcher 挂载之间的盲区漏掉文件变更。
-    const snapshotStartRevision = eventBus.revision;
+    // 发现目标仓库后、执行 git status 前立即挂载 watcher，防止冷启动/切仓期间盲区漏掉文件变更
     let discoveredForCache = [];
     const snapshotBase = await discoverAndBuildSnapshot({
       workspaceUris: effectiveUris,
@@ -521,8 +524,12 @@ export function createApiRouter(deps) {
     const scopedRevision = snapshotBase.workspaceKey
       ? eventBus.getRevision(snapshotBase.workspaceKey)
       : eventBus.revision;
-    const changedDuringQuery = scopedRevision > snapshotStartRevision;
-    const snapshotRevision = changedDuringQuery ? snapshotStartRevision : scopedRevision;
+    const pendingDuringQuery = snapshotBase.workspaceKey
+      ? eventBus.pendingRefresh(snapshotBase.workspaceKey, snapshotStartRevision)
+      : eventBus.pendingRefresh(null, snapshotStartRevision);
+    const anyChangedDuringQuery = scopedRevision > snapshotStartRevision;
+    const repoChangedDuringQuery = pendingDuringQuery === 'status' || pendingDuringQuery === 'full';
+    const snapshotRevision = anyChangedDuringQuery ? snapshotStartRevision : scopedRevision;
 
     const snapshotData = {
       workspaceKey: snapshotBase.workspaceKey,
@@ -537,7 +544,7 @@ export function createApiRouter(deps) {
       if (
         snapshotBase.activeRepo &&
         snapshotBase.workspaceKey &&
-        !changedDuringQuery &&
+        !repoChangedDuringQuery &&
         watchState.active &&
         !watchState.degraded &&
         !hasPendingWatcherChange(snapshotBase.activeRepo)
@@ -578,7 +585,10 @@ export function createApiRouter(deps) {
       ? sinceRevision
       : eventBus.getRevision(workspaceKey);
     watcher.setTarget(repo);
-    const { branchInfo, changes } = await queryWorktreeStatus(repo.worktreePath);
+    const [{ branchInfo, changes }, preferences] = await Promise.all([
+      queryWorktreeStatus(repo.worktreePath),
+      preferencesStore.load(),
+    ]);
     const watchState = watcher.applyStatusBudget(changes, repo);
     return {
       workspaceKey,
@@ -586,6 +596,7 @@ export function createApiRouter(deps) {
       activeRepo: withHeadInfo(repo, branchInfo),
       changes,
       watchState,
+      locale: preferences.locale,
     };
   };
 
@@ -659,12 +670,20 @@ export function createApiRouter(deps) {
       };
     }
 
-    return eventBus.waitForEvent({
+    const eventResult = await eventBus.waitForEvent({
       sinceRevision,
       timeoutMs,
       signal: context?.signal,
       scopeKey: workspaceKey,
     });
+    if (eventResult.refresh === 'locale') {
+      const preferences = await preferencesStore.load();
+      return {
+        ...eventResult,
+        locale: preferences.locale,
+      };
+    }
+    return eventResult;
   };
 
   const handleStage = async (rawBody, context) => {
@@ -963,7 +982,12 @@ export function createApiRouter(deps) {
     if (body.splitRatio !== undefined) {
       allowedPatch.splitRatio = body.splitRatio;
     }
-    return preferencesStore.update(allowedPatch);
+    // 在 preferencesStore 串行写队列内原子对比新旧语言，避免并发切换漏广播及非法入参冗余读盘
+    const { previous, current } = await preferencesStore.updateWithPrevious(allowedPatch);
+    if (allowedPatch.locale !== undefined && current.locale !== previous.locale) {
+      eventBus.bumpRevision({ refresh: 'locale' });
+    }
+    return current;
   };
 
   const routeMap = new Map([

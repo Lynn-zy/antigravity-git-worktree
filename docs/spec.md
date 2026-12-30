@@ -296,7 +296,7 @@ git -c core.quotepath=false --no-optional-locks rev-parse \
 只有工作区文件变化时，前端用它代替完整快照：沿用上次快照记录的仓库，只执行一次 `git status`，不重跑仓库发现、`git log` 与 `git remote`。
 
 - **Request**：`{ "workspaceKey": "...", "sinceRevision": 12 }`（`workspaceKey` 必须来自本进程内的一次 `/api/snapshot`，否则返回 `NO_REPOSITORY`，前端随即回退到完整快照）
-- **Response `data`**：`{ "workspaceKey", "revision", "activeRepo", "changes", "watchState" }`，字段格式与 `/api/snapshot` 相同；`activeRepo` 的 HEAD、分支、上游与领先落后数取自本次 status，其余字段沿用上次快照。
+- **Response `data`**：`{ "workspaceKey", "revision", "activeRepo", "changes", "watchState", "locale" }`，字段格式与 `/api/snapshot` 相同；`activeRepo` 的 HEAD、分支、上游与领先落后数取自本次 status，`locale` 为最新持久化语言偏好，其余字段沿用上次快照。
 - **版本号**：在执行 `git status` 前取当前版本号返回，执行期间到达的变更由下一轮长轮询补上；若 `sinceRevision` 之后还有未处理的 `full` 级变更，则原样返回 `sinceRevision`，让下一轮长轮询立即要求完整快照。
 
 #### 3. `POST /api/commit/detail` 与 `POST /api/commit/stats`
@@ -331,8 +331,8 @@ git -c core.quotepath=false --no-optional-locks rev-parse \
 
 - **Request**：`{ "workspaceKey": "...", "sinceRevision": 12, "timeoutMs": 20000 }`（后端将 `timeoutMs` 钳制在 `1000–20000` 毫秒）
 - **行为**：
-  - 每次变更都带刷新级别：工作区文件变化、监听降级通知，以及 `stage`、`unstage`、`discard` 写操作为 `status` 级；`.git` 元数据变化（`HEAD`、`refs`、`packed-refs`、`index`、`config`、`worktrees`）、`commit`、`fetch`、`pull`、`push` 与不带作用域的广播为 `full` 级。
-  - 返回 `{ "revision": current, "refresh": "none" | "status" | "full" }`：`sinceRevision` 之后没有变更为 `none`；全部是 `status` 级为 `status`（前端调用 `/api/status`）；其中有任意一次 `full` 级为 `full`（前端调用 `/api/snapshot`）。
+  - 每次变更都带刷新级别（按优先级递增）：仅跨会话语言偏好变更为 `locale` 级（全局广播，不触发 Git 查询，也不淘汰短期快照缓存）；工作区文件变化、监听降级通知，以及 `stage`、`unstage`、`discard` 写操作为 `status` 级；`.git` 元数据变化（`HEAD`、`refs`、`packed-refs`、`index`、`config`、`worktrees`）、`commit`、`fetch`、`pull`、`push` 与不带作用域的默认广播为 `full` 级。
+  - 返回 `{ "revision": current, "refresh": "none" | "locale" | "status" | "full", "locale"?: string }`：`sinceRevision` 之后没有变更为 `none`；仅有语言变更为 `locale` 并附带最新 `locale` 字段（前端仅更新界面语言）；含 `status` 级为 `status`（前端调用 `/api/status`）；含任意 `full` 级为 `full`（前端调用 `/api/snapshot`）。
   - 已有变更时立即返回；否则挂起 Promise 注册到 `event-bus.mjs`，当 `fs.watch` 防抖触发或写操作完成后立刻 `resolve`；到达 `timeoutMs` 仍无变化则返回 `refresh: "none"`。会话未知、监听已被 LRU 淘汰或 Sidecar 重启时直接返回 `full`。
   - 同一客户端重连或关闭时通过上限清理避免内存泄漏（最多同时挂起 8 个等待者，超出时提前唤醒最旧者返回 `refresh: "none"`）。
 
@@ -366,7 +366,7 @@ git -c core.quotepath=false --no-optional-locks rev-parse \
 #### 9. `POST /api/preferences`
 
 - **Request**：`{ "locale": "zh-CN", "graphScope": "all", "splitRatio": 0.4 }`（任意子集字段，缺省字段保留原值）
-- **行为**：校验字段白名单与范围（`splitRatio` 钳制在 `0.15–0.85`），原子写入 `ANTIGRAVITY_EXECUTABLE_DATA_DIR/prefs.json`（先写临时文件再 `rename`）；Standalone 模式写 `os.tmpdir()/antigravity-git-worktree-prefs.json`（前端也可叠加 `localStorage`）。
+- **行为**：校验字段白名单与范围（`splitRatio` 钳制在 `0.15–0.85`），在串行写队列内原子写入 `ANTIGRAVITY_EXECUTABLE_DATA_DIR/prefs.json`（先写临时文件再 `rename`）；Standalone 模式写 `os.tmpdir()/antigravity-git-worktree-prefs.json`（前端也可叠加 `localStorage`）。仅当 `locale` 实际发生变化时向 `event-bus.mjs` 广播 `refresh: "locale"`，以同步其他已打开会话的界面语言；`graphScope` 与 `splitRatio` 不跨会话广播，保持各已打开会话独立。
 
 ## 6. Git CLI 执行、并发锁与文件监听策略
 

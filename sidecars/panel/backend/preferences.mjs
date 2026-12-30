@@ -124,7 +124,8 @@ async function atomicWriteJson(filePath, payload) {
  * @returns {{
  *   filePath: string,
  *   load: () => Promise<{ locale: 'auto' | 'zh-CN' | 'en', graphScope: 'auto' | 'all', splitRatio: number }>,
- *   update: (rawPatch: unknown) => Promise<{ locale: 'auto' | 'zh-CN' | 'en', graphScope: 'auto' | 'all', splitRatio: number }>
+ *   update: (rawPatch: unknown) => Promise<{ locale: 'auto' | 'zh-CN' | 'en', graphScope: 'auto' | 'all', splitRatio: number }>,
+ *   updateWithPrevious: (rawPatch: unknown) => Promise<{ previous: { locale: 'auto' | 'zh-CN' | 'en', graphScope: 'auto' | 'all', splitRatio: number }, current: { locale: 'auto' | 'zh-CN' | 'en', graphScope: 'auto' | 'all', splitRatio: number } }>
  * }} 偏好读写控制器
  */
 export function createPreferencesStore(options = {}) {
@@ -143,25 +144,28 @@ export function createPreferencesStore(options = {}) {
 
   const load = () => writeChain.then(() => readFromDisk());
 
-  const update = async (rawPatch) => {
+  const updateWithPrevious = async (rawPatch) => {
     const patch = validatePreferencesPatch(rawPatch);
     const task = writeChain.then(async () => {
-      const current = await readFromDisk();
-      const next = {
-        ...current,
+      const previous = await readFromDisk();
+      const current = {
+        ...previous,
         ...patch,
       };
-      await atomicWriteJson(filePath, next);
-      return next;
+      await atomicWriteJson(filePath, current);
+      return { previous, current };
     });
     // 单次更新失败不能阻断后续偏好读写链路
     writeChain = task.catch(() => {});
     return task;
   };
 
+  const update = (rawPatch) => updateWithPrevious(rawPatch).then((result) => result.current);
+
   return {
     filePath,
     load,
     update,
+    updateWithPrevious,
   };
 }

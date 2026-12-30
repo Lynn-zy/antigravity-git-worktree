@@ -2075,6 +2075,12 @@ test('集成测试：/api/snapshot 短期缓存仅在 allowCached 且监听活�
   assert.equal(queryCount, 1, '不同编码但指向同一目录的 URI 带 allowCached: true 应直接命中短期缓存');
   assert.equal(cachedHit.body.data.workspaceKey, first.body.data.workspaceKey);
   assert.equal(cachedHit.body.data.preferences.locale, 'en', '命中缓存时仍应返回最新持久化偏好');
+  assert.equal(
+    cachedHit.body.data.revision,
+    eventBus.getRevision(first.body.data.workspaceKey),
+    '纯语言变更后命中缓存仍应推进返回版本号，避免后续长轮询立刻收到多余 locale 唤醒',
+  );
+  assert.ok(cachedHit.body.data.revision > first.body.data.revision);
 
   // 3) 默认不带 allowCached 与 forceRefresh: true 均绕过缓存重跑查询
   const uncachedDefault = await router.dispatch('/api/snapshot', { workspaceUris: [baseUri] });
@@ -2400,4 +2406,115 @@ test('集成测试：后台静默 fetch 支持远端引用变化检测、按仓�
   assert.equal(noRemoteSilent.statusCode, 200);
   assert.equal(noRemoteSilent.body.data.skipped, 'error');
   assert.equal(noRemoteSilent.body.data.errorCode, ERROR_CODES.NO_REMOTE);
+});
+
+test('跨会话偏好同步仅广播语言变更（locale），不广播 graphScope/splitRatio，且合并 status 变更时返回最新语言', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm2-locale-sync-'));
+  const repoDir = path.join(root, 'repo');
+  await initConfiguredRepo(repoDir, 'main');
+  fs.writeFileSync(path.join(repoDir, 'readme.md'), 'init\n');
+  await execGit(['add', '--', 'readme.md'], repoDir);
+  await execGit(['commit', '-m', 'init'], repoDir);
+
+  const eventBus = createEventBus({ initialRevision: 1 });
+  const watcher = createWatcherPool({
+    watchFn: () => ({ close() {} }),
+    existsFn: () => true,
+  });
+  const preferencesStore = createPreferencesStore({
+    filePath: path.join(root, 'prefs.json'),
+  });
+  const router = createApiRouter({
+    eventBus,
+    watcher,
+    preferencesStore,
+    mockFixture: createMockFixtureStore({ eventBus }),
+  });
+  t.after(() => {
+    watcher.close();
+    eventBus.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // 1) EventBus 级别优先级：正序升级（none < locale < status < full）、逆序保留高级别与全局等待者
+  assert.equal(eventBus.pendingRefresh('ws-x', 1), 'none');
+  eventBus.bumpRevision({ refresh: 'locale' });
+  assert.equal(eventBus.pendingRefresh('ws-x', 1), 'locale');
+  assert.equal(eventBus.pendingRefresh(null, 1), 'locale');
+  eventBus.bumpRevision({ scopeKeys: ['ws-x'], refresh: 'status' });
+  assert.equal(eventBus.pendingRefresh('ws-x', 1), 'status');
+  assert.equal(eventBus.pendingRefresh('ws-y', 1), 'locale');
+  eventBus.bumpRevision({ refresh: 'locale' });
+  assert.equal(eventBus.pendingRefresh('ws-x', 1), 'status', '先 status 后 locale 仍须保持 status 级别');
+  eventBus.bumpRevision({ scopeKeys: ['ws-x'], refresh: 'full' });
+  eventBus.bumpRevision({ refresh: 'locale' });
+  assert.equal(eventBus.pendingRefresh('ws-x', 1), 'full', '先 full 后 locale 仍须保持 full 级别');
+  assert.equal(eventBus.pendingRefresh(null, 1), 'full');
+
+  // 2) 会话 A 初始化快照并挂起长轮询
+  const snapA = await router.dispatch('/api/snapshot', {
+    workspaceUris: [toFileUri(repoDir)],
+  });
+  assert.equal(snapA.statusCode, 200);
+  const wsKey = snapA.body.data.workspaceKey;
+  let revA = snapA.body.data.revision;
+
+  // 3) 会话 B 仅修改 graphScope 与 splitRatio：已挂起的长轮询不得被提前唤醒，随后切换语言才唤醒
+  let waitSettled = false;
+  const waitLocalePromise = router.dispatch('/api/events/wait', {
+    workspaceKey: wsKey,
+    sinceRevision: revA,
+    timeoutMs: 5000,
+  }).then((res) => {
+    waitSettled = true;
+    return res;
+  });
+
+  const scopeOnlyRes = await router.dispatch('/api/preferences', {
+    graphScope: 'all',
+    splitRatio: 0.6,
+  });
+  assert.equal(scopeOnlyRes.statusCode, 200);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(waitSettled, false, '仅改 graphScope/splitRatio 不得提前唤醒已挂起的其他会话');
+  assert.equal(eventBus.pendingRefresh(wsKey, revA), 'none');
+
+  // 4) 会话 B 切换语言为 en：立即以 refresh: 'locale' 唤醒会话 A 并附带最新 locale
+  const localeChangeRes = await router.dispatch('/api/preferences', { locale: 'en' });
+  assert.equal(localeChangeRes.statusCode, 200);
+  const waitLocaleRes = await waitLocalePromise;
+  assert.equal(waitLocaleRes.statusCode, 200);
+  assert.equal(waitLocaleRes.body.data.refresh, 'locale');
+  assert.equal(waitLocaleRes.body.data.locale, 'en');
+  assert.ok(waitLocaleRes.body.data.revision > revA);
+  revA = waitLocaleRes.body.data.revision;
+
+  // 5) 重复提交相同语言不得再次广播；并发来回切换（zh-CN -> en）均在串行锁内对比，不得漏发广播
+  await router.dispatch('/api/preferences', { locale: 'en' });
+  assert.equal(eventBus.pendingRefresh(wsKey, revA), 'none');
+
+  const [backToZh, againToEn] = await Promise.all([
+    router.dispatch('/api/preferences', { locale: 'zh-CN' }),
+    router.dispatch('/api/preferences', { locale: 'en' }),
+  ]);
+  assert.equal(backToZh.statusCode, 200);
+  assert.equal(againToEn.statusCode, 200);
+  assert.ok(eventBus.getRevision(wsKey) >= revA + 2, '串行锁内两次真实语言切换均须递增版本');
+  revA = eventBus.getRevision(wsKey);
+
+  // 6) 语言变更与工作区 status 变更同时发生时，事件合并升级为 status 且 /api/status 返回最新 locale
+  await router.dispatch('/api/preferences', { locale: 'zh-CN' });
+  eventBus.bumpRevision({ scopeKeys: [wsKey], refresh: 'status' });
+  const mergedWait = await router.dispatch('/api/events/wait', {
+    workspaceKey: wsKey,
+    sinceRevision: revA,
+    timeoutMs: 5000,
+  });
+  assert.equal(mergedWait.body.data.refresh, 'status');
+  const statusRes = await router.dispatch('/api/status', {
+    workspaceKey: wsKey,
+    sinceRevision: revA,
+  });
+  assert.equal(statusRes.statusCode, 200);
+  assert.equal(statusRes.body.data.locale, 'zh-CN');
 });
